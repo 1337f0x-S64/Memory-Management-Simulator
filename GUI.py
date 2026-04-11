@@ -7,7 +7,7 @@ Three panels accessible via tab buttons:
 
 NO simulation logic is included — all widgets are pure UI scaffolding.
 """
-
+import random
 import sys
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QStackedWidget,
@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QComboBox, QPushButton,
     QFrame, QScrollArea, QSizePolicy,
 )
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import QTimer, Qt, QSize
 from PySide6.QtGui import QFont, QIntValidator
 
 
@@ -132,6 +132,14 @@ def mk_divider():
         f"border: none; border-top: 1px solid {C['border_light']}; margin: 0;"
     )
     line.setFixedHeight(1)
+    return line
+
+def mk_divider_v():
+    """Vertical separator."""
+    line = QFrame()
+    line.setFrameShape(QFrame.Shape.VLine)
+    line.setStyleSheet(f"border: none; border-left: 1px solid {C['border_light']}; margin: 0;")
+    line.setFixedWidth(1)
     return line
 
 
@@ -808,16 +816,126 @@ class LogView(QFrame):
         sb.setValue(sb.maximum())
 
     def clear(self):
-        while self._log_lay.count() > 1:   # keep the stretch
-            item = self._log_lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        for i in reversed(range(self._log_lay.count())):
+            item = self._log_lay.itemAt(i)
+            widget = item.widget()
+
+            if widget and widget is not self._placeholder:
+                self._log_lay.removeWidget(widget)
+                widget.deleteLater()
+
         self._placeholder.show()
+
+class PageReplacementSimulator:
+    def __init__(self, frame_count: int, algorithm: str):
+        self.frame_count = frame_count
+        self.algorithm = algorithm
+        self.frames = []
+        self.queue = []          # for FIFO
+        self.last_used = {}      # for LRU
+        self.aging_counters = {} # for Aging
+        self.ref_bits = {}      # for WSClock
+        self.clock_hand = 0     # for WSClock
+        self.time = 0
+        self.hits = 0
+        self.faults = 0
+
+    def step(self, page: int):
+        self.time += 1
+
+        if self.algorithm == "Aging":
+            for p in self.frames:
+                self.aging_counters[p] = self.aging_counters.get(p, 0) >> 1
+
+        # HIT
+        if page in self.frames:
+            self.hits += 1
+
+            if self.algorithm == "LRU":
+                self.last_used[page] = self.time
+
+            if self.algorithm == "WSClock":
+                self.ref_bits[page] = 1   
+
+            return {
+                "type": "hit",
+                "frames": self.frames.copy(),
+                "victim": None
+            }
+
+        # FAULT
+        self.faults += 1
+
+        # Space available
+        if len(self.frames) < self.frame_count:
+            self.frames.append(page)
+            if self.algorithm == "FIFO":
+                self.queue.append(page)
+            if self.algorithm == "LRU":
+                self.last_used[page] = self.time
+            if self.algorithm == "Aging":
+                self.aging_counters[page] = self.aging_counters.get(page, 0) | 0b10000000
+            if self.algorithm == "WSClock":
+                self.ref_bits[page] = 1
+            
+
+            return {
+                "type": "fault",
+                "frames": self.frames.copy(),
+                "victim": None
+            }
+
+        # Replacement needed
+        if self.algorithm == "FIFO":
+            victim = self.queue.pop(0)
+        elif self.algorithm == "LRU":
+            victim = min(self.last_used, key=self.last_used.get)
+            del self.last_used[victim]
+        elif self.algorithm == "Aging":
+            victim = min(self.frames, key=lambda p: self.aging_counters.get(p, 0))
+            del self.aging_counters[victim]
+
+        elif self.algorithm == "WSClock":
+            while True:
+                current = self.frames[self.clock_hand]
+
+                if self.ref_bits.get(current, 0) == 0:
+                    victim = current
+                    break
+                else:
+                    self.ref_bits[current] = 0
+                    self.clock_hand = (self.clock_hand + 1) % self.frame_count
+
+        else:
+            victim = self.frames[0]
+
+        self.frames[self.frames.index(victim)] = page
+
+        if self.algorithm == "WSClock":
+            self.ref_bits[page] = 1
+            del self.ref_bits[victim]
+            self.clock_hand = (self.clock_hand + 1) % self.frame_count
+
+        if self.algorithm == "FIFO":
+            self.queue.append(page)
+
+        if self.algorithm == "LRU":
+            self.last_used[page] = self.time
+
+        return {
+            "type": "fault",
+            "frames": self.frames.copy(),
+            "victim": victim
+        }
 
 
 class PageReplacementPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.sim = None
+        self.ref_string = []
+        self.current_step = 0
+
         self.setStyleSheet("background: transparent;")
 
         root = QVBoxLayout(self)
@@ -864,6 +982,10 @@ class PageReplacementPanel(QWidget):
         self.btn_run    = mk_btn("Run ▶", primary=True)
         self.btn_step   = mk_btn("Step →")
         self.btn_reset  = mk_btn("Reset")
+        self.btn_new.clicked.connect(self.generate_reference_string)
+        self.btn_step.clicked.connect(self.step_simulation)
+        self.btn_run.clicked.connect(self.run_simulation)
+        self.btn_reset.clicked.connect(self.reset_all)
         for b in (self.btn_new, self.btn_run, self.btn_step, self.btn_reset):
             btn_row.addWidget(b)
         btn_col.addLayout(btn_row)
@@ -967,18 +1089,105 @@ class PageReplacementPanel(QWidget):
         for i, slot in enumerate(self.frame_slots):
             slot.setVisible(i < n)
 
+    def generate_reference_string(self):
+        self.ref_string = [random.randint(0, 9) for _ in range(12)]
+        self.ref_display.load(self.ref_string)
+        self.current_step = 0
+        self.log_view.clear()
+
+        # reset metrics
+        self.hits_lbl.setText("0")
+        self.faults_lbl.setText("0")
+        self.rate_lbl.setText("—")
+        self.steps_lbl.setText("0")
+
+        # reset frames
+        for slot in self.frame_slots:
+            slot.reset()
+
+        # create simulator
+        frames = int(self.frames_combo.currentText())
+        algo = self.algo_combo.currentText()
+        self.sim = PageReplacementSimulator(frames, algo)
+
+
+    def step_simulation(self):
+        if not self.sim or self.current_step >= len(self.ref_string):
+            return
+
+        page = self.ref_string[self.current_step]
+        result = self.sim.step(page)
+
+        # highlight current reference
+        self.ref_display.mark(self.current_step, "current")
+
+        # update frames
+        for i, slot in enumerate(self.frame_slots):
+            if i < len(result["frames"]):
+                slot.set_page(result["frames"][i])
+            else:
+                slot.reset()
+
+        # logging + coloring
+        if result["type"] == "hit":
+            self.log_view.append(f"Page {page} → HIT", C["success_fg"])
+            self.ref_display.mark(self.current_step, "hit")
+        else:
+            if result["victim"] is not None:
+                self.log_view.append(
+                    f"Page {page} → FAULT (evicted {result['victim']})",
+                    C["evict_fg"]
+                )
+            else:
+                self.log_view.append(f"Page {page} → FAULT", C["evict_fg"])
+            self.ref_display.mark(self.current_step, "fault")
+
+        # update metrics
+        self.hits_lbl.setText(str(self.sim.hits))
+        self.faults_lbl.setText(str(self.sim.faults))
+
+        total = self.sim.hits + self.sim.faults
+        rate = (self.sim.hits / total) * 100 if total > 0 else 0
+        self.rate_lbl.setText(f"{rate:.0f}%")
+
+        self.steps_lbl.setText(str(self.current_step + 1))
+        self.current_step += 1
+
+
+    def run_simulation(self):
+        # prevent multiple timers
+        if hasattr(self, "timer") and self.timer.isActive():
+            return
+
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.step_simulation)
+        self.timer.start(800)
+
+
+    def reset_all(self):
+        # stop timer if running
+        if hasattr(self, "timer"):
+            self.timer.stop()
+
+        self.ref_display.clear_all()
+        self.log_view.clear()
+
+        for slot in self.frame_slots:
+            slot.reset()
+
+        self.hits_lbl.setText("0")
+        self.faults_lbl.setText("0")
+        self.rate_lbl.setText("—")
+        self.steps_lbl.setText("0")
+
+        self.sim = None
+        self.current_step = 0
 
 # ============================================================================
 # Panel 3 — Free Space Management (GUI only, no logic)
 # ============================================================================
 
-def mk_divider_v():
-    """Vertical separator."""
-    line = QFrame()
-    line.setFrameShape(QFrame.Shape.VLine)
-    line.setStyleSheet(f"border: none; border-left: 1px solid {C['border_light']}; margin: 0;")
-    line.setFixedWidth(1)
-    return line
+
 
 
 class MemorySegment(QFrame):
@@ -1210,6 +1419,8 @@ class FreeSpacePanel(QWidget):
 
         ctrl_lay.addWidget(mk_divider_v())
 
+
+
         # Buttons
         btn_col = QVBoxLayout()
         btn_col.setSpacing(6)
@@ -1312,6 +1523,185 @@ class FreeSpacePanel(QWidget):
         self.block_table.reload([
             {"id": 0, "start": 0, "size": 256, "state": "free"}
         ])
+
+        # Internal memory representation
+        self.blocks = [
+            {"id": 0, "start": 0, "size": 256, "state": "free"}
+        ]
+        self.next_id = 1
+
+        self.btn_alloc.clicked.connect(self.allocate)
+        self.btn_free.clicked.connect(self.free_random)
+        self.btn_compact.clicked.connect(self.compact_memory)
+        self.btn_reset.clicked.connect(self.reset_memory)
+    
+    
+    def allocate(self):
+        strategy = self.strat_combo.currentText()
+        size = int(self.size_input.text())
+
+        candidate_index = -1
+
+        # -------------------------------
+        # FIRST FIT
+        # -------------------------------
+        if strategy == "First Fit":
+            for i, block in enumerate(self.blocks):
+                if block["state"] == "free" and block["size"] >= size:
+                    candidate_index = i
+                    break
+
+        # -------------------------------
+        # BEST FIT
+        # -------------------------------
+        elif strategy == "Best Fit":
+            best_size = float("inf")
+            for i, block in enumerate(self.blocks):
+                if block["state"] == "free" and block["size"] >= size:
+                    if block["size"] < best_size:
+                        best_size = block["size"]
+                        candidate_index = i
+
+        # -------------------------------
+        # WORST FIT
+        # -------------------------------
+        elif strategy == "Worst Fit":
+            worst_size = -1
+            for i, block in enumerate(self.blocks):
+                if block["state"] == "free" and block["size"] >= size:
+                    if block["size"] > worst_size:
+                        worst_size = block["size"]
+                        candidate_index = i
+
+        # -------------------------------
+        # QUICK FIT (simplified)
+        # -------------------------------
+        elif strategy == "Quick Fit":
+            # Try exact match first
+            for i, block in enumerate(self.blocks):
+                if block["state"] == "free" and block["size"] == size:
+                    candidate_index = i
+                    break
+
+            # fallback → first fit
+            if candidate_index == -1:
+                for i, block in enumerate(self.blocks):
+                    if block["state"] == "free" and block["size"] >= size:
+                        candidate_index = i
+                        break
+
+        # -------------------------------
+        # NO BLOCK FOUND
+        # -------------------------------
+        if candidate_index == -1:
+            self.update_ui("Allocation failed ❌", error=True)
+            return
+
+        # -------------------------------
+        # SPLIT BLOCK
+        # -------------------------------
+        block = self.blocks[candidate_index]
+
+        new_block = {
+            "id": self.next_id,
+            "start": block["start"],
+            "size": size,
+            "state": "used"
+        }
+        self.next_id += 1
+
+        remaining = block["size"] - size
+
+        self.blocks[candidate_index] = new_block
+
+        if remaining > 0:
+            self.blocks.insert(candidate_index + 1, {
+                "id": self.next_id,
+                "start": block["start"] + size,
+                "size": remaining,
+                "state": "free"
+            })
+            self.next_id += 1
+
+        self.update_ui(f"{strategy}: Allocated {size} KB")
+    
+    def free_random(self):
+        used_blocks = [b for b in self.blocks if b["state"] == "used"]
+
+        if not used_blocks:
+            self.update_ui("No blocks to free")
+            return
+
+        block = random.choice(used_blocks)
+        block["state"] = "free"
+
+        self.merge_free_blocks()
+        self.update_ui(f"Freed block #{block['id']}")
+
+    def merge_free_blocks(self):
+        i = 0
+        while i < len(self.blocks) - 1:
+            if self.blocks[i]["state"] == "free" and self.blocks[i+1]["state"] == "free":
+                self.blocks[i]["size"] += self.blocks[i+1]["size"]
+                del self.blocks[i+1]
+            else:
+                i += 1
+
+    def compact_memory(self):
+        new_blocks = []
+        current_start = 0
+
+        # Move used blocks
+        for block in self.blocks:
+            if block["state"] == "used":
+                new_blocks.append({
+                    "id": block["id"],
+                    "start": current_start,
+                    "size": block["size"],
+                    "state": "used"
+                })
+                current_start += block["size"]
+
+        # Add one big free block
+        free_size = 256 - current_start
+        if free_size > 0:
+            new_blocks.append({
+                "id": self.next_id,
+                "start": current_start,
+                "size": free_size,
+                "state": "free"
+            })
+            self.next_id += 1
+
+        self.blocks = new_blocks
+        self.update_ui("Memory compacted")
+
+    def reset_memory(self):
+        self.blocks = [
+            {"id": 0, "start": 0, "size": 256, "state": "free"}
+        ]
+        self.next_id = 1
+        self.update_ui("Reset memory")
+
+    def update_ui(self, message, error=False):
+        self.mem_bar.reload(self.blocks)
+        self.block_table.reload(self.blocks)
+
+        used = sum(b["size"] for b in self.blocks if b["state"] == "used")
+        free = sum(b["size"] for b in self.blocks if b["state"] == "free")
+        free_blocks = sum(1 for b in self.blocks if b["state"] == "free")
+
+        self.used_lbl.setText(f"{used} KB")
+        self.free_lbl.setText(f"{free} KB")
+        self.blocks_lbl.setText(str(free_blocks))
+
+        allocations = sum(1 for b in self.blocks if b["state"] == "used")
+        self.allocs_lbl.setText(str(allocations))
+
+        if error:
+            self.log_view.append(message, C["evict_fg"])
+        else:
+            self.log_view.append(message, C["text_secondary"])
 
 
 # ============================================================================
