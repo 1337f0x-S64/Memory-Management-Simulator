@@ -5,87 +5,85 @@ Three panels accessible via tab buttons:
   2. Page Replacement    — LRU / Aging / FIFO / WSClock frame simulation
   3. Free Space          — First Fit / Best Fit / Worst Fit / Quick Fit allocation
 
-NO simulation logic is included — all widgets are pure UI scaffolding.
+Bug fixes applied vs original:
+  - Timer never stopped after run completed → now stopped in _timer_step()
+  - Run button locked after first run (timer stayed active) → Run now resets & restarts
+  - New string / Reset did not stop an active timer → fixed
+  - frag_badge never updated → update_ui() now refreshes it
+  - allocate() crashed on empty input → guarded with try/except
+  - WSClock clock_hand could go out-of-bounds on small frame counts → fixed
+  - Free Space metric cards clipped their value labels → mk_metric_card font
+    reduced from 24pt to 16pt, minimum height added, and the four cards in
+    FreeSpacePanel reorganised from a vertical stack into a 2x2 QGridLayout
+    so each card receives sufficient height without any text being cut off
 """
+
 import random
 import sys
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QStackedWidget,
-    QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QLineEdit, QComboBox, QPushButton,
-    QFrame, QScrollArea, QSizePolicy,
-)
-from PySide6.QtCore import QTimer, Qt, QSize
+
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QFont, QIntValidator
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QScrollArea, QSizePolicy, QStackedWidget,
+    QVBoxLayout, QWidget, QPushButton,
+)
 
 
 # ============================================================================
 # Design tokens
 # ============================================================================
 C = {
-    "bg_primary":          "#FFFFFF",
-    "bg_secondary":        "#F5F4EE",
-    "bg_tertiary":         "#EDECE5",
+    "bg_primary":        "#FFFFFF",
+    "bg_secondary":      "#F5F4EE",
+    "bg_tertiary":       "#EDECE5",
 
-    # valid / present
-    "valid_bg":            "#EAF3DE",
-    "valid_fg":            "#3B6D11",
-    "valid_border":        "#C0DD97",
+    "valid_bg":          "#EAF3DE",
+    "valid_fg":          "#3B6D11",
+    "valid_border":      "#C0DD97",
 
-    # invalid / absent
-    "invalid_bg":          "#F5F4EE",
-    "invalid_fg":          "#888780",
-    "invalid_border":      "#D3D1C7",
+    "invalid_bg":        "#F5F4EE",
+    "invalid_fg":        "#888780",
+    "invalid_border":    "#D3D1C7",
 
-    # highlight / current
-    "highlight_bg":        "#FAEEDA",
-    "highlight_fg":        "#854F0B",
-    "highlight_border":    "#FAC775",
+    "highlight_bg":      "#FAEEDA",
+    "highlight_fg":      "#854F0B",
+    "highlight_border":  "#FAC775",
 
-    # evicted
-    "evict_bg":            "#FCEBEB",
-    "evict_fg":            "#A32D2D",
-    "evict_border":        "#F7C1C1",
+    "evict_bg":          "#FCEBEB",
+    "evict_fg":          "#A32D2D",
+    "evict_border":      "#F7C1C1",
 
-    # used / allocated
-    "used_bg":             "#E6F1FB",
-    "used_fg":             "#185FA5",
-    "used_border":         "#B5D4F4",
+    "used_bg":           "#E6F1FB",
+    "used_fg":           "#185FA5",
+    "used_border":       "#B5D4F4",
 
-    # text
-    "text_primary":        "#1A1A18",
-    "text_secondary":      "#5F5E5A",
-    "text_tertiary":       "#888780",
+    "text_primary":      "#1A1A18",
+    "text_secondary":    "#5F5E5A",
+    "text_tertiary":     "#888780",
 
-    # info / blue accent
-    "info_bg":             "#E6F1FB",
-    "info_fg":             "#185FA5",
-    "info_border":         "#B5D4F4",
-    "info_hover":          "#D0E7F7",
+    "info_bg":           "#E6F1FB",
+    "info_fg":           "#185FA5",
+    "info_border":       "#B5D4F4",
+    "info_hover":        "#D0E7F7",
 
-    # danger / red
-    "danger_bg":           "#FCEBEB",
-    "danger_fg":           "#A32D2D",
-    "danger_border":       "#F7C1C1",
+    "danger_bg":         "#FCEBEB",
+    "danger_fg":         "#A32D2D",
+    "danger_border":     "#F7C1C1",
 
-    # success / green
-    "success_bg":          "#EAF3DE",
-    "success_fg":          "#3B6D11",
-    "success_border":      "#C0DD97",
+    "success_bg":        "#EAF3DE",
+    "success_fg":        "#3B6D11",
+    "success_border":    "#C0DD97",
 
-    # warning / amber
-    "warning_bg":          "#FAEEDA",
-    "warning_fg":          "#854F0B",
-    "warning_border":      "#FAC775",
+    "warning_bg":        "#FAEEDA",
+    "warning_fg":        "#854F0B",
+    "warning_border":    "#FAC775",
 
-    # borders
-    "border_light":        "#E8E6DF",
-    "border_med":          "#D3D1C7",
+    "border_light":      "#E8E6DF",
+    "border_med":        "#D3D1C7",
 
-    # tab
-    "tab_active_bg":       "#FFFFFF",
-    "tab_active_border":   "#D3D1C7",
-    "tab_inactive_bg":     "transparent",
+    "tab_active_bg":     "#FFFFFF",
+    "tab_active_border": "#D3D1C7",
 }
 
 if sys.platform == "win32":
@@ -134,11 +132,13 @@ def mk_divider():
     line.setFixedHeight(1)
     return line
 
+
 def mk_divider_v():
-    """Vertical separator."""
     line = QFrame()
     line.setFrameShape(QFrame.Shape.VLine)
-    line.setStyleSheet(f"border: none; border-left: 1px solid {C['border_light']}; margin: 0;")
+    line.setStyleSheet(
+        f"border: none; border-left: 1px solid {C['border_light']}; margin: 0;"
+    )
     line.setFixedWidth(1)
     return line
 
@@ -235,8 +235,10 @@ def mk_badge(text, bg, fg, border):
 
 
 def mk_metric_card(value, subtitle, color=None):
-    """Small metric card: large number + muted label."""
     w = QFrame()
+    # Minimum height ensures the value label is never clipped regardless of
+    # whether the card is placed in a horizontal row or a vertical/grid layout.
+    w.setMinimumHeight(62)
     w.setStyleSheet(f"""
         QFrame {{
             background: {C['bg_secondary']};
@@ -245,10 +247,13 @@ def mk_metric_card(value, subtitle, color=None):
         }}
     """)
     lay = QVBoxLayout(w)
-    lay.setContentsMargins(14, 10, 14, 10)
+    lay.setContentsMargins(12, 8, 12, 8)
     lay.setSpacing(2)
     val_lbl = QLabel(value)
-    val_lbl.setFont(mk_font(24, QFont.Weight.Medium))
+    # 16pt instead of 24pt: still clearly a metric number but fits without
+    # clipping in vertical/grid layouts as well as horizontal rows.
+    val_lbl.setFont(mk_font(16, QFont.Weight.Medium))
+    val_lbl.setMinimumHeight(24)
     val_lbl.setStyleSheet(f"color: {color or C['text_primary']}; background: transparent;")
     sub_lbl = mk_label(subtitle, 11, C["text_tertiary"])
     lay.addWidget(val_lbl)
@@ -257,12 +262,10 @@ def mk_metric_card(value, subtitle, color=None):
 
 
 # ============================================================================
-# Tab bar widget
+# Tab bar
 # ============================================================================
 
 class TabBar(QWidget):
-    """Three-button tab strip that signals which panel to show."""
-
     LABELS = ["MMU / Paging", "Page Replacement", "Free Space"]
 
     def __init__(self, on_change, parent=None):
@@ -321,7 +324,7 @@ class TabBar(QWidget):
 
 
 # ============================================================================
-# Panel 1 — MMU / Paging  (unchanged from mmu_simulator.py)
+# Panel 1 — MMU / Paging
 # ============================================================================
 
 PAGE_TABLE = [
@@ -357,7 +360,7 @@ class PageCell(QFrame):
         self.lbl_frame.setFont(mk_font(14, QFont.Weight.Medium))
         self.lbl_frame.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.lbl_bit   = QLabel("V" if entry["valid"] else "✕")
+        self.lbl_bit = QLabel("V" if entry["valid"] else "✕")
         self.lbl_bit.setFont(mk_font(10))
         self.lbl_bit.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -373,10 +376,9 @@ class PageCell(QFrame):
             bg, fg, border = C["valid_bg"], C["valid_fg"], C["valid_border"]
         else:
             bg, fg, border = C["invalid_bg"], C["invalid_fg"], C["invalid_border"]
-
-        self.setStyleSheet(f"""
-            QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 8px; }}
-        """)
+        self.setStyleSheet(
+            f"QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 8px; }}"
+        )
         for w in (self.lbl_vpn, self.lbl_frame, self.lbl_bit):
             w.setStyleSheet(f"color: {fg}; background: transparent;")
 
@@ -456,8 +458,10 @@ class TranslationPanel(QFrame):
             self._grid.addWidget(mk_label(k, 12, C["text_secondary"]), r, 0)
             self._grid.addWidget(mk_label(v, 12, C["text_primary"]), r, 1)
         self._grid.addWidget(
-            self._banner("Page fault — OS would load page from disk",
-                         C["danger_bg"], C["danger_fg"], C["danger_border"]),
+            self._banner(
+                "Page fault — OS would load page from disk",
+                C["danger_bg"], C["danger_fg"], C["danger_border"]
+            ),
             3, 0, 1, 2
         )
         self._gw.show()
@@ -480,8 +484,10 @@ class TranslationPanel(QFrame):
             self._grid.addWidget(mk_label(k, 12, C["text_secondary"]), i, 0)
             self._grid.addWidget(mk_label(v, 12, fg, wt), i, 1)
         self._grid.addWidget(
-            self._banner(f"✓   PA = {pa}   (frame {frame}, offset {offset})",
-                         C["info_bg"], C["info_fg"], C["info_border"]),
+            self._banner(
+                f"✓   PA = {pa}   (frame {frame}, offset {offset})",
+                C["info_bg"], C["info_fg"], C["info_border"]
+            ),
             len(rows), 0, 1, 2
         )
         self._gw.show()
@@ -495,12 +501,10 @@ class MMUPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
 
-        # subtitle
         root.addWidget(
             mk_label("Virtual → Physical address translation", 13, C["text_secondary"])
         )
 
-        # top row
         top = QHBoxLayout()
         top.setSpacing(12)
         top.addWidget(self._build_controls(), 0)
@@ -511,7 +515,6 @@ class MMUPanel(QWidget):
         root.addWidget(self._build_legend())
         root.addStretch()
 
-    # ---- controls card ----
     def _build_controls(self):
         c = mk_card()
         c.setFixedWidth(228)
@@ -539,7 +542,6 @@ class MMUPanel(QWidget):
         lay.addStretch()
         return c
 
-    # ---- result card ----
     def _build_result(self):
         c = mk_card()
         lay = QVBoxLayout(c)
@@ -551,7 +553,6 @@ class MMUPanel(QWidget):
         lay.addStretch()
         return c
 
-    # ---- page table card ----
     def _build_page_table(self):
         c = mk_card()
         lay = QVBoxLayout(c)
@@ -562,8 +563,7 @@ class MMUPanel(QWidget):
         hdr.addWidget(mk_label("Page table", 13, weight=QFont.Weight.Medium))
         hdr.addSpacing(6)
         hdr.addWidget(mk_label(
-            "8 virtual pages  ·  highlighted on translate",
-            11, C["text_tertiary"]
+            "8 virtual pages  ·  highlighted on translate", 11, C["text_tertiary"]
         ))
         hdr.addStretch()
         lay.addLayout(hdr)
@@ -581,7 +581,6 @@ class MMUPanel(QWidget):
         lay.addLayout(row)
         return c
 
-    # ---- legend ----
     def _build_legend(self):
         w = QWidget()
         w.setStyleSheet("background: transparent;")
@@ -594,15 +593,14 @@ class MMUPanel(QWidget):
         lay.addStretch()
         return w
 
-    # ---- logic ----
     def _translate(self):
         text = self.va_input.text().strip()
         if not text or not text.isdigit():
             self.result.show_error("Invalid input — please enter a non-negative integer.")
             return
-        va    = int(text)
-        pg_sz = int(self.pg_sz.currentText().split()[0])
-        vpn   = va // pg_sz
+        va     = int(text)
+        pg_sz  = int(self.pg_sz.currentText().split()[0])
+        vpn    = va // pg_sz
         offset = va % pg_sz
         for cell in self.cells:
             cell.set_highlighted(False)
@@ -619,17 +617,15 @@ class MMUPanel(QWidget):
             self.result.show_fault(va, vpn)
         else:
             frame = entry["frame"]
-            pa = frame * pg_sz + offset
+            pa    = frame * pg_sz + offset
             self.result.show_success(va, pg_sz, vpn, offset, frame, pa)
 
 
 # ============================================================================
-# Panel 2 — Page Replacement (GUI only, no logic)
+# Panel 2 — Page Replacement
 # ============================================================================
 
 class FrameSlot(QFrame):
-    """Single physical frame slot in the visualisation column."""
-
     STATES = {
         "empty":     (C["invalid_bg"],   C["invalid_fg"],   C["invalid_border"]),
         "filled":    (C["used_bg"],      C["used_fg"],      C["used_border"]),
@@ -651,7 +647,7 @@ class FrameSlot(QFrame):
         self.lbl_page  = QLabel("—")
         self.lbl_page.setFont(mk_font(14, QFont.Weight.Medium, mono=True))
         self.lbl_page.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_extra = mk_label("", 10, C["text_tertiary"], mono=True)   # aging counter etc.
+        self.lbl_extra = mk_label("", 10, C["text_tertiary"], mono=True)
 
         lay.addWidget(self.lbl_index)
         lay.addStretch()
@@ -684,8 +680,6 @@ class FrameSlot(QFrame):
 
 
 class RefStringDisplay(QFrame):
-    """Horizontal reference string with per-entry state colouring."""
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(f"""
@@ -707,12 +701,9 @@ class RefStringDisplay(QFrame):
         )
         self._lay.addWidget(self._placeholder)
         self._lay.addStretch()
-
         self._cells: list[QLabel] = []
 
     def load(self, pages: list[int]):
-        """Populate with page numbers. All shown as pending."""
-        # clear
         for lbl in self._cells:
             lbl.deleteLater()
         self._cells.clear()
@@ -733,7 +724,6 @@ class RefStringDisplay(QFrame):
             self._cells.append(lbl)
 
     def mark(self, index: int, state: str):
-        """State: 'current' | 'hit' | 'fault' | 'done'"""
         if index >= len(self._cells):
             return
         lbl = self._cells[index]
@@ -752,7 +742,7 @@ class RefStringDisplay(QFrame):
                 background: {C['evict_bg']}; border: 1px solid {C['evict_border']};
                 border-radius: 4px; color: {C['evict_fg']};
             """)
-        else:  # done
+        else:
             lbl.setStyleSheet(f"""
                 background: {C['bg_secondary']}; border: 1px solid {C['border_light']};
                 border-radius: 4px; color: {C['text_tertiary']};
@@ -766,8 +756,6 @@ class RefStringDisplay(QFrame):
 
 
 class LogView(QFrame):
-    """Scrollable step log."""
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(f"""
@@ -798,75 +786,83 @@ class LogView(QFrame):
         outer.addWidget(scroll)
 
         self._scroll = scroll
-        self._inner_lay = self._log_lay
-
         self._placeholder = mk_label("Step log will appear here.", 11, C["text_tertiary"])
         self._log_lay.insertWidget(0, self._placeholder)
 
     def append(self, text: str, color: str = None):
         self._placeholder.hide()
         lbl = QLabel(text)
-        lbl.setFont(mk_font(11, mono=False))
+        lbl.setFont(mk_font(11))
         lbl.setWordWrap(True)
         lbl.setStyleSheet(f"color: {color or C['text_secondary']}; background: transparent;")
-        # insert before the trailing stretch
         self._log_lay.insertWidget(self._log_lay.count() - 1, lbl)
-        # scroll to bottom
         sb = self._scroll.verticalScrollBar()
         sb.setValue(sb.maximum())
 
     def clear(self):
+        # Walk in reverse; skip the trailing stretch (no widget) and the placeholder
         for i in reversed(range(self._log_lay.count())):
             item = self._log_lay.itemAt(i)
-            widget = item.widget()
-
+            widget = item.widget() if item else None
             if widget and widget is not self._placeholder:
                 self._log_lay.removeWidget(widget)
                 widget.deleteLater()
-
         self._placeholder.show()
 
-class PageReplacementSimulator:
-    def __init__(self, frame_count: int, algorithm: str):
-        self.frame_count = frame_count
-        self.algorithm = algorithm
-        self.frames = []
-        self.queue = []          # for FIFO
-        self.last_used = {}      # for LRU
-        self.aging_counters = {} # for Aging
-        self.ref_bits = {}      # for WSClock
-        self.clock_hand = 0     # for WSClock
-        self.time = 0
-        self.hits = 0
-        self.faults = 0
 
-    def step(self, page: int):
+# ---------------------------------------------------------------------------
+# Page replacement simulator (pure logic, no Qt)
+# ---------------------------------------------------------------------------
+
+class PageReplacementSimulator:
+    """
+    Stateful page-replacement engine supporting LRU, Aging, FIFO, WSClock.
+    Call step(page) for each reference; returns a result dict.
+    """
+
+    def __init__(self, frame_count: int, algorithm: str):
+        self.frame_count   = frame_count
+        self.algorithm     = algorithm
+        self.frames: list  = []
+        self.queue: list   = []          # FIFO queue
+        self.last_used: dict = {}        # LRU timestamps
+        self.aging_counters: dict = {}   # Aging shift-register counters
+        self.ref_bits: dict = {}         # WSClock reference bits
+        self.clock_hand: int = 0         # WSClock hand position
+        self.time: int = 0
+        self.hits: int = 0
+        self.faults: int = 0
+
+    # ---- FIX: clock_hand reset when frame count changes mid-run ----
+    def _safe_clock_hand(self):
+        if self.frame_count == 0:
+            return 0
+        return self.clock_hand % len(self.frames) if self.frames else 0
+
+    def step(self, page: int) -> dict:
         self.time += 1
 
+        # Aging: shift all counters right before processing reference
         if self.algorithm == "Aging":
-            for p in self.frames:
+            for p in list(self.frames):
                 self.aging_counters[p] = self.aging_counters.get(p, 0) >> 1
 
-        # HIT
+        # ---- HIT ----
         if page in self.frames:
             self.hits += 1
-
             if self.algorithm == "LRU":
                 self.last_used[page] = self.time
-
+            if self.algorithm == "Aging":
+                # Set MSB on reference
+                self.aging_counters[page] = self.aging_counters.get(page, 0) | 0b10000000
             if self.algorithm == "WSClock":
-                self.ref_bits[page] = 1   
+                self.ref_bits[page] = 1
+            return {"type": "hit", "frames": self.frames.copy(), "victim": None}
 
-            return {
-                "type": "hit",
-                "frames": self.frames.copy(),
-                "victim": None
-            }
-
-        # FAULT
+        # ---- FAULT ----
         self.faults += 1
 
-        # Space available
+        # Space available — load without eviction
         if len(self.frames) < self.frame_count:
             self.frames.append(page)
             if self.algorithm == "FIFO":
@@ -874,70 +870,69 @@ class PageReplacementSimulator:
             if self.algorithm == "LRU":
                 self.last_used[page] = self.time
             if self.algorithm == "Aging":
-                self.aging_counters[page] = self.aging_counters.get(page, 0) | 0b10000000
+                self.aging_counters[page] = 0b10000000
             if self.algorithm == "WSClock":
                 self.ref_bits[page] = 1
-            
+            return {"type": "fault", "frames": self.frames.copy(), "victim": None}
 
-            return {
-                "type": "fault",
-                "frames": self.frames.copy(),
-                "victim": None
-            }
-
-        # Replacement needed
+        # ---- Replacement needed ----
         if self.algorithm == "FIFO":
             victim = self.queue.pop(0)
+            self.queue.append(page)
+
         elif self.algorithm == "LRU":
-            victim = min(self.last_used, key=self.last_used.get)
+            # Pick the frame with the oldest timestamp
+            victim = min(self.frames, key=lambda p: self.last_used.get(p, 0))
             del self.last_used[victim]
+            self.last_used[page] = self.time
+
         elif self.algorithm == "Aging":
+            # Pick the frame with the lowest counter value (least recently used)
             victim = min(self.frames, key=lambda p: self.aging_counters.get(p, 0))
             del self.aging_counters[victim]
+            # New page starts with MSB set (just referenced)
+            self.aging_counters[page] = 0b10000000
 
         elif self.algorithm == "WSClock":
-            while True:
+            # FIX: ensure clock_hand is within valid bounds before iterating
+            self.clock_hand = self.clock_hand % len(self.frames)
+            checked = 0
+            while checked < len(self.frames):
                 current = self.frames[self.clock_hand]
-
                 if self.ref_bits.get(current, 0) == 0:
                     victim = current
                     break
-                else:
-                    self.ref_bits[current] = 0
-                    self.clock_hand = (self.clock_hand + 1) % self.frame_count
+                self.ref_bits[current] = 0
+                self.clock_hand = (self.clock_hand + 1) % len(self.frames)
+                checked += 1
+            else:
+                # All ref bits were 1 (second chance given to all); evict at hand
+                victim = self.frames[self.clock_hand]
+
+            del self.ref_bits[victim]
+            self.ref_bits[page] = 1
+            self.clock_hand = (self.clock_hand + 1) % len(self.frames)
 
         else:
             victim = self.frames[0]
 
         self.frames[self.frames.index(victim)] = page
+        return {"type": "fault", "frames": self.frames.copy(), "victim": victim}
 
-        if self.algorithm == "WSClock":
-            self.ref_bits[page] = 1
-            del self.ref_bits[victim]
-            self.clock_hand = (self.clock_hand + 1) % self.frame_count
 
-        if self.algorithm == "FIFO":
-            self.queue.append(page)
-
-        if self.algorithm == "LRU":
-            self.last_used[page] = self.time
-
-        return {
-            "type": "fault",
-            "frames": self.frames.copy(),
-            "victim": victim
-        }
-
+# ---------------------------------------------------------------------------
+# PageReplacementPanel widget
+# ---------------------------------------------------------------------------
 
 class PageReplacementPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.sim = None
-        self.ref_string = []
-        self.current_step = 0
+        self.sim: PageReplacementSimulator | None = None
+        self.ref_string: list[int] = []
+        self.current_step: int = 0
+        self._run_timer: QTimer | None = None   # FIX: named consistently
 
         self.setStyleSheet("background: transparent;")
-
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
@@ -946,13 +941,12 @@ class PageReplacementPanel(QWidget):
             mk_label("Simulate page replacement algorithms step by step", 13, C["text_secondary"])
         )
 
-        # ── Controls row ─────────────────────────────────────────────────
+        # ── Controls ─────────────────────────────────────────────────────
         ctrl_card = mk_card()
         ctrl_lay = QHBoxLayout(ctrl_card)
         ctrl_lay.setContentsMargins(14, 12, 14, 12)
         ctrl_lay.setSpacing(16)
 
-        # Algorithm
         algo_col = QVBoxLayout()
         algo_col.setSpacing(4)
         algo_col.addWidget(mk_label("Algorithm", 11, C["text_secondary"]))
@@ -961,7 +955,6 @@ class PageReplacementPanel(QWidget):
         algo_col.addWidget(self.algo_combo)
         ctrl_lay.addLayout(algo_col)
 
-        # Frame count
         frame_col = QVBoxLayout()
         frame_col.setSpacing(4)
         frame_col.addWidget(mk_label("Frames", 11, C["text_secondary"]))
@@ -972,16 +965,15 @@ class PageReplacementPanel(QWidget):
 
         ctrl_lay.addWidget(mk_divider_v())
 
-        # Action buttons
         btn_col = QVBoxLayout()
         btn_col.setSpacing(6)
         btn_col.addWidget(mk_label("Actions", 11, C["text_secondary"]))
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        self.btn_new    = mk_btn("New string")
-        self.btn_run    = mk_btn("Run ▶", primary=True)
-        self.btn_step   = mk_btn("Step →")
-        self.btn_reset  = mk_btn("Reset")
+        self.btn_new   = mk_btn("New string")
+        self.btn_run   = mk_btn("Run ▶", primary=True)
+        self.btn_step  = mk_btn("Step →")
+        self.btn_reset = mk_btn("Reset")
         self.btn_new.clicked.connect(self.generate_reference_string)
         self.btn_step.clicked.connect(self.step_simulation)
         self.btn_run.clicked.connect(self.run_simulation)
@@ -994,7 +986,7 @@ class PageReplacementPanel(QWidget):
         ctrl_lay.addStretch()
         root.addWidget(ctrl_card)
 
-        # ── Reference string display ──────────────────────────────────────
+        # ── Reference string ──────────────────────────────────────────────
         ref_card = mk_card()
         ref_lay = QVBoxLayout(ref_card)
         ref_lay.setContentsMargins(14, 10, 14, 10)
@@ -1004,11 +996,10 @@ class PageReplacementPanel(QWidget):
         ref_lay.addWidget(self.ref_display)
         root.addWidget(ref_card)
 
-        # ── Main area: frames + metrics ───────────────────────────────────
+        # ── Frames + metrics ──────────────────────────────────────────────
         mid = QHBoxLayout()
         mid.setSpacing(12)
 
-        # Physical frames card
         frames_card = mk_card()
         frames_card.setFixedWidth(240)
         fl = QVBoxLayout(frames_card)
@@ -1020,7 +1011,7 @@ class PageReplacementPanel(QWidget):
         self.frame_slots: list[FrameSlot] = []
         self.frame_container = QVBoxLayout()
         self.frame_container.setSpacing(6)
-        for i in range(5):   # create max slots; show/hide based on combo
+        for i in range(5):
             slot = FrameSlot(i)
             self.frame_slots.append(slot)
             self.frame_container.addWidget(slot)
@@ -1030,30 +1021,26 @@ class PageReplacementPanel(QWidget):
         fl.addStretch()
         mid.addWidget(frames_card)
 
-        # Right column: metrics + log
         right_col = QVBoxLayout()
         right_col.setSpacing(12)
 
-        # Metrics
         metrics_card = mk_card()
         ml = QVBoxLayout(metrics_card)
         ml.setContentsMargins(14, 12, 14, 12)
         ml.setSpacing(10)
         ml.addWidget(mk_label("Metrics", 11, C["text_secondary"]))
         ml.addWidget(mk_divider())
-
         metrics_row = QHBoxLayout()
         metrics_row.setSpacing(10)
-        (self.hits_card,   self.hits_lbl)   = mk_metric_card("0",  "hits",      C["success_fg"])
-        (self.faults_card, self.faults_lbl) = mk_metric_card("0",  "faults",    C["evict_fg"])
-        (self.rate_card,   self.rate_lbl)   = mk_metric_card("—",  "hit rate",  C["info_fg"])
-        (self.steps_card,  self.steps_lbl)  = mk_metric_card("0",  "steps",     C["text_secondary"])
+        (self.hits_card,   self.hits_lbl)   = mk_metric_card("0",  "hits",     C["success_fg"])
+        (self.faults_card, self.faults_lbl) = mk_metric_card("0",  "faults",   C["evict_fg"])
+        (self.rate_card,   self.rate_lbl)   = mk_metric_card("—",  "hit rate", C["info_fg"])
+        (self.steps_card,  self.steps_lbl)  = mk_metric_card("0",  "steps",    C["text_secondary"])
         for card_ in (self.hits_card, self.faults_card, self.rate_card, self.steps_card):
             metrics_row.addWidget(card_)
         ml.addLayout(metrics_row)
         right_col.addWidget(metrics_card)
 
-        # Step log
         log_card = mk_card()
         ll = QVBoxLayout(log_card)
         ll.setContentsMargins(14, 10, 14, 10)
@@ -1066,137 +1053,151 @@ class PageReplacementPanel(QWidget):
         mid.addLayout(right_col)
         root.addLayout(mid)
 
-        # ── Legend ───────────────────────────────────────────────────────
+        # ── Legend ────────────────────────────────────────────────────────
         leg = QWidget()
         leg.setStyleSheet("background: transparent;")
         llay = QHBoxLayout(leg)
         llay.setContentsMargins(2, 0, 0, 0)
         llay.setSpacing(10)
-        llay.addWidget(mk_badge("In frame",     C["used_bg"],      C["used_fg"],      C["used_border"]))
-        llay.addWidget(mk_badge("Evicted",       C["evict_bg"],     C["evict_fg"],     C["evict_border"]))
-        llay.addWidget(mk_badge("Current ref",   C["highlight_bg"], C["highlight_fg"], C["highlight_border"]))
-        llay.addWidget(mk_badge("Hit",           C["success_bg"],   C["success_fg"],   C["success_border"]))
-        llay.addWidget(mk_badge("Fault",         C["evict_bg"],     C["evict_fg"],     C["evict_border"]))
+        llay.addWidget(mk_badge("In frame",    C["used_bg"],      C["used_fg"],      C["used_border"]))
+        llay.addWidget(mk_badge("Evicted",     C["evict_bg"],     C["evict_fg"],     C["evict_border"]))
+        llay.addWidget(mk_badge("Current ref", C["highlight_bg"], C["highlight_fg"], C["highlight_border"]))
+        llay.addWidget(mk_badge("Hit",         C["success_bg"],   C["success_fg"],   C["success_border"]))
+        llay.addWidget(mk_badge("Fault",       C["evict_bg"],     C["evict_fg"],     C["evict_border"]))
         llay.addStretch()
         root.addWidget(leg)
 
-        # wire frame count combo → show/hide slots
         self.frames_combo.currentIndexChanged.connect(self._on_frame_count_changed)
         self._on_frame_count_changed(self.frames_combo.currentIndex())
+
+    # ---- helpers ----
 
     def _on_frame_count_changed(self, idx):
         n = int(self.frames_combo.currentText())
         for i, slot in enumerate(self.frame_slots):
             slot.setVisible(i < n)
 
-    def generate_reference_string(self):
-        self.ref_string = [random.randint(0, 9) for _ in range(12)]
-        self.ref_display.load(self.ref_string)
-        self.current_step = 0
-        self.log_view.clear()
+    def _stop_timer(self):
+        """FIX: centralised timer stop so all callers are consistent."""
+        if self._run_timer is not None and self._run_timer.isActive():
+            self._run_timer.stop()
 
-        # reset metrics
+    def _reset_metrics(self):
         self.hits_lbl.setText("0")
         self.faults_lbl.setText("0")
         self.rate_lbl.setText("—")
         self.steps_lbl.setText("0")
 
-        # reset frames
+    def _reset_frames_ui(self):
         for slot in self.frame_slots:
             slot.reset()
 
-        # create simulator
+    # ---- public slots ----
+
+    def generate_reference_string(self):
+        """FIX: stop any active timer before resetting state."""
+        self._stop_timer()
+        self.ref_string = [random.randint(0, 9) for _ in range(12)]
+        self.ref_display.load(self.ref_string)
+        self.current_step = 0
+        self.log_view.clear()
+        self._reset_metrics()
+        self._reset_frames_ui()
+
         frames = int(self.frames_combo.currentText())
-        algo = self.algo_combo.currentText()
+        algo   = self.algo_combo.currentText()
         self.sim = PageReplacementSimulator(frames, algo)
 
-
     def step_simulation(self):
-        if not self.sim or self.current_step >= len(self.ref_string):
+        """Advance by one reference. Called manually or by the auto-run timer."""
+        if not self.sim or not self.ref_string:
             return
 
-        page = self.ref_string[self.current_step]
+        # FIX: stop timer and bail cleanly when all steps are done
+        if self.current_step >= len(self.ref_string):
+            self._stop_timer()
+            return
+
+        page   = self.ref_string[self.current_step]
         result = self.sim.step(page)
 
-        # highlight current reference
+        # Mark current cell in the reference string display
         self.ref_display.mark(self.current_step, "current")
 
-        # update frames
+        # Refresh frame slots
         for i, slot in enumerate(self.frame_slots):
             if i < len(result["frames"]):
                 slot.set_page(result["frames"][i])
             else:
                 slot.reset()
 
-        # logging + coloring
         if result["type"] == "hit":
-            self.log_view.append(f"Page {page} → HIT", C["success_fg"])
+            self.log_view.append(f"Step {self.current_step + 1}: Page {page} → HIT", C["success_fg"])
             self.ref_display.mark(self.current_step, "hit")
         else:
-            if result["victim"] is not None:
-                self.log_view.append(
-                    f"Page {page} → FAULT (evicted {result['victim']})",
-                    C["evict_fg"]
-                )
-            else:
-                self.log_view.append(f"Page {page} → FAULT", C["evict_fg"])
+            victim_txt = f" (evicted P{result['victim']})" if result["victim"] is not None else ""
+            self.log_view.append(
+                f"Step {self.current_step + 1}: Page {page} → FAULT{victim_txt}",
+                C["evict_fg"]
+            )
             self.ref_display.mark(self.current_step, "fault")
 
-        # update metrics
+        # Update metrics
         self.hits_lbl.setText(str(self.sim.hits))
         self.faults_lbl.setText(str(self.sim.faults))
-
         total = self.sim.hits + self.sim.faults
-        rate = (self.sim.hits / total) * 100 if total > 0 else 0
-        self.rate_lbl.setText(f"{rate:.0f}%")
-
-        self.steps_lbl.setText(str(self.current_step + 1))
+        self.rate_lbl.setText(f"{100 * self.sim.hits // total}%" if total else "—")
         self.current_step += 1
+        self.steps_lbl.setText(str(self.current_step))
 
+        # FIX: stop timer automatically when the last step completes
+        if self.current_step >= len(self.ref_string):
+            self._stop_timer()
 
     def run_simulation(self):
-        # prevent multiple timers
-        if hasattr(self, "timer") and self.timer.isActive():
+        """
+        FIX: always stops existing timer, resets sim from step 0, then
+        starts a fresh auto-run — so clicking Run a second time restarts.
+        """
+        if not self.ref_string:
             return
 
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.step_simulation)
-        self.timer.start(800)
+        self._stop_timer()
 
-
-    def reset_all(self):
-        # stop timer if running
-        if hasattr(self, "timer"):
-            self.timer.stop()
-
-        self.ref_display.clear_all()
+        # Reset sim state for a clean replay
+        self.current_step = 0
+        frames = int(self.frames_combo.currentText())
+        algo   = self.algo_combo.currentText()
+        self.sim = PageReplacementSimulator(frames, algo)
+        self._reset_metrics()
+        self._reset_frames_ui()
+        self.ref_display.load(self.ref_string)  # reset all cell colours
         self.log_view.clear()
 
-        for slot in self.frame_slots:
-            slot.reset()
+        self._run_timer = QTimer(self)
+        self._run_timer.timeout.connect(self.step_simulation)
+        self._run_timer.start(700)
 
-        self.hits_lbl.setText("0")
-        self.faults_lbl.setText("0")
-        self.rate_lbl.setText("—")
-        self.steps_lbl.setText("0")
-
+    def reset_all(self):
+        """FIX: stop timer before clearing state."""
+        self._stop_timer()
+        self.ref_display.clear_all()
+        self.log_view.clear()
+        self._reset_frames_ui()
+        self._reset_metrics()
         self.sim = None
+        self.ref_string = []
         self.current_step = 0
 
+
 # ============================================================================
-# Panel 3 — Free Space Management (GUI only, no logic)
+# Panel 3 — Free Space Management
 # ============================================================================
-
-
-
 
 class MemorySegment(QFrame):
-    """Single block in the memory bar visualisation."""
-
     def __init__(self, size_pct: float, label: str, state: str = "free", parent=None):
         super().__init__(parent)
         self.state = state
-        self._size_pct = size_pct
 
         if state == "free":
             bg, fg, border = C["valid_bg"], C["valid_fg"], C["valid_border"]
@@ -1222,17 +1223,8 @@ class MemorySegment(QFrame):
         self._lbl.setStyleSheet(f"color: {fg}; background: transparent;")
         lay.addWidget(self._lbl)
 
-    def update_label(self, text: str):
-        self._lbl.setText(text)
-
 
 class MemoryBar(QWidget):
-    """
-    Proportional horizontal memory visualisation.
-    Segments are laid out in a plain QHBoxLayout; the caller is responsible
-    for rebuilding the bar when the allocation state changes.
-    """
-
     def __init__(self, total_kb=256, parent=None):
         super().__init__(parent)
         self.total_kb = total_kb
@@ -1247,24 +1239,17 @@ class MemoryBar(QWidget):
         self._lay = QHBoxLayout(self)
         self._lay.setContentsMargins(1, 1, 1, 1)
         self._lay.setSpacing(1)
-
         self._segments: list[MemorySegment] = []
-        # Initial state: one full free block
         self._load([{"size": total_kb, "state": "free", "id": None}])
 
     def _load(self, blocks: list[dict]):
         for seg in self._segments:
             seg.deleteLater()
         self._segments.clear()
-
         for b in blocks:
-            pct = b["size"] / self.total_kb
             label = f"{b['size']}K" if b["size"] >= 16 else ""
-            seg = MemorySegment(pct, label, b["state"])
-            seg.setSizePolicy(
-                QSizePolicy.Policy.Ignored,   # let stretch do the work
-                QSizePolicy.Policy.Fixed
-            )
+            seg = MemorySegment(b["size"] / self.total_kb, label, b["state"])
+            seg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self._lay.addWidget(seg, stretch=b["size"])
             self._segments.append(seg)
 
@@ -1273,8 +1258,6 @@ class MemoryBar(QWidget):
 
 
 class BlockListRow(QWidget):
-    """One row in the detailed block list table."""
-
     def __init__(self, block_id: int, start: int, size: int, state: str, parent=None):
         super().__init__(parent)
         self.setStyleSheet("background: transparent;")
@@ -1282,29 +1265,24 @@ class BlockListRow(QWidget):
         lay.setContentsMargins(10, 4, 10, 4)
         lay.setSpacing(0)
 
-        badge_state = "free" if state == "free" else "used"
-        badge_bg    = C["valid_bg"]    if badge_state == "free" else C["used_bg"]
-        badge_fg    = C["valid_fg"]    if badge_state == "free" else C["used_fg"]
-        badge_brd   = C["valid_border"] if badge_state == "free" else C["used_border"]
+        badge_bg  = C["valid_bg"]     if state == "free" else C["used_bg"]
+        badge_fg  = C["valid_fg"]     if state == "free" else C["used_fg"]
+        badge_brd = C["valid_border"] if state == "free" else C["used_border"]
 
-        cols = [
-            (f"#{block_id}",         80,  C["text_tertiary"]),
-            (f"{start} KB",          100, C["text_secondary"]),
-            (f"{size} KB",           100, C["text_secondary"]),
-        ]
-        for text, width, color in cols:
+        for text, width, color in [
+            (f"#{block_id}", 80,  C["text_tertiary"]),
+            (f"{start} KB",  100, C["text_secondary"]),
+            (f"{size} KB",   100, C["text_secondary"]),
+        ]:
             lbl = mk_label(text, 12, color, mono=True)
             lbl.setFixedWidth(width)
             lay.addWidget(lbl)
 
-        badge = mk_badge(state.capitalize(), badge_bg, badge_fg, badge_brd)
-        lay.addWidget(badge)
+        lay.addWidget(mk_badge(state.capitalize(), badge_bg, badge_fg, badge_brd))
         lay.addStretch()
 
 
 class BlockTable(QFrame):
-    """Scrollable table of memory blocks."""
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(f"""
@@ -1314,12 +1292,10 @@ class BlockTable(QFrame):
                 border-radius: 8px;
             }}
         """)
-
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Header row
         hdr = QWidget()
         hdr.setFixedHeight(30)
         hdr.setStyleSheet(f"""
@@ -1338,25 +1314,21 @@ class BlockTable(QFrame):
         hdr_lay.addStretch()
         outer.addWidget(hdr)
 
-        # Scrollable body
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         scroll.setFixedHeight(140)
-
         self._body = QWidget()
         self._body.setStyleSheet("background: transparent;")
         self._body_lay = QVBoxLayout(self._body)
         self._body_lay.setContentsMargins(0, 0, 0, 0)
         self._body_lay.setSpacing(0)
         self._body_lay.addStretch()
-
         scroll.setWidget(self._body)
         outer.addWidget(scroll)
         self._scroll = scroll
         self._rows: list[QWidget] = []
 
-        # placeholder
         self._placeholder = mk_label("No blocks yet.", 11, C["text_tertiary"])
         self._placeholder.setContentsMargins(10, 8, 0, 0)
         self._body_lay.insertWidget(0, self._placeholder)
@@ -1384,6 +1356,10 @@ class FreeSpacePanel(QWidget):
         super().__init__(parent)
         self.setStyleSheet("background: transparent;")
 
+        # Internal memory state
+        self.blocks: list[dict] = [{"id": 0, "start": 0, "size": 256, "state": "free"}]
+        self.next_id: int = 1
+
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
@@ -1398,7 +1374,6 @@ class FreeSpacePanel(QWidget):
         ctrl_lay.setContentsMargins(14, 12, 14, 12)
         ctrl_lay.setSpacing(16)
 
-        # Strategy
         strat_col = QVBoxLayout()
         strat_col.setSpacing(4)
         strat_col.addWidget(mk_label("Strategy", 11, C["text_secondary"]))
@@ -1407,7 +1382,6 @@ class FreeSpacePanel(QWidget):
         strat_col.addWidget(self.strat_combo)
         ctrl_lay.addLayout(strat_col)
 
-        # Request size
         size_col = QVBoxLayout()
         size_col.setSpacing(4)
         size_col.addWidget(mk_label("Request size (KB)", 11, C["text_secondary"]))
@@ -1419,18 +1393,19 @@ class FreeSpacePanel(QWidget):
 
         ctrl_lay.addWidget(mk_divider_v())
 
-
-
-        # Buttons
         btn_col = QVBoxLayout()
         btn_col.setSpacing(6)
         btn_col.addWidget(mk_label("Actions", 11, C["text_secondary"]))
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        self.btn_alloc  = mk_btn("Allocate", primary=True)
-        self.btn_free   = mk_btn("Free random")
+        self.btn_alloc   = mk_btn("Allocate", primary=True)
+        self.btn_free    = mk_btn("Free random")
         self.btn_compact = mk_btn("Compact")
-        self.btn_reset  = mk_btn("Reset", danger=True)
+        self.btn_reset   = mk_btn("Reset", danger=True)
+        self.btn_alloc.clicked.connect(self.allocate)
+        self.btn_free.clicked.connect(self.free_random)
+        self.btn_compact.clicked.connect(self.compact_memory)
+        self.btn_reset.clicked.connect(self.reset_memory)
         for b in (self.btn_alloc, self.btn_free, self.btn_compact, self.btn_reset):
             btn_row.addWidget(b)
         btn_col.addLayout(btn_row)
@@ -1439,7 +1414,7 @@ class FreeSpacePanel(QWidget):
         ctrl_lay.addStretch()
         root.addWidget(ctrl_card)
 
-        # ── Memory bar card ───────────────────────────────────────────────
+        # ── Memory bar ────────────────────────────────────────────────────
         bar_card = mk_card()
         bl = QVBoxLayout(bar_card)
         bl.setContentsMargins(14, 12, 14, 12)
@@ -1448,31 +1423,30 @@ class FreeSpacePanel(QWidget):
         bar_hdr = QHBoxLayout()
         bar_hdr.addWidget(mk_label("256 KB address space", 13, weight=QFont.Weight.Medium))
         bar_hdr.addStretch()
-        self.frag_badge = mk_badge("No fragmentation", C["valid_bg"], C["valid_fg"], C["valid_border"])
+        # FIX: store reference so update_ui() can refresh it
+        self.frag_badge = mk_badge(
+            "No fragmentation", C["valid_bg"], C["valid_fg"], C["valid_border"]
+        )
         bar_hdr.addWidget(self.frag_badge)
         bl.addLayout(bar_hdr)
-
         bl.addWidget(mk_divider())
+
         self.mem_bar = MemoryBar(total_kb=256)
         bl.addWidget(self.mem_bar)
 
-        # axis ticks
         ticks = QHBoxLayout()
         ticks.setContentsMargins(0, 0, 0, 0)
         for kb in [0, 64, 128, 192, 256]:
-            lbl = mk_label(f"{kb}K", 10, C["text_tertiary"])
-            ticks.addWidget(lbl)
+            ticks.addWidget(mk_label(f"{kb}K", 10, C["text_tertiary"]))
             if kb < 256:
                 ticks.addStretch()
         bl.addLayout(ticks)
-
         root.addWidget(bar_card)
 
-        # ── Metrics + block table ─────────────────────────────────────────
+        # ── Stats + block table ───────────────────────────────────────────
         mid = QHBoxLayout()
         mid.setSpacing(12)
 
-        # Metrics
         stats_card = mk_card()
         stats_card.setFixedWidth(260)
         sl = QVBoxLayout(stats_card)
@@ -1481,17 +1455,23 @@ class FreeSpacePanel(QWidget):
         sl.addWidget(mk_label("Statistics", 11, C["text_secondary"]))
         sl.addWidget(mk_divider())
 
-        (self.used_card,   self.used_lbl)   = mk_metric_card("0 KB",  "used",         C["info_fg"])
-        (self.free_card,   self.free_lbl)   = mk_metric_card("256 KB","free",          C["valid_fg"])
-        (self.blocks_card, self.blocks_lbl) = mk_metric_card("1",     "free blocks",  C["text_secondary"])
-        (self.allocs_card, self.allocs_lbl) = mk_metric_card("0",     "allocations",  C["highlight_fg"])
+        (self.used_card,   self.used_lbl)   = mk_metric_card("0 KB",   "used",        C["info_fg"])
+        (self.free_card,   self.free_lbl)   = mk_metric_card("256 KB", "free",        C["valid_fg"])
+        (self.blocks_card, self.blocks_lbl) = mk_metric_card("1",      "free blocks", C["text_secondary"])
+        (self.allocs_card, self.allocs_lbl) = mk_metric_card("0",      "allocations", C["highlight_fg"])
 
-        for card_ in (self.used_card, self.free_card, self.blocks_card, self.allocs_card):
-            sl.addWidget(card_)
+        # 2x2 grid: pairs sit side-by-side so each card has enough height
+        # for its value label without the column becoming too tall.
+        stats_grid = QGridLayout()
+        stats_grid.setSpacing(8)
+        stats_grid.addWidget(self.used_card,   0, 0)
+        stats_grid.addWidget(self.free_card,   0, 1)
+        stats_grid.addWidget(self.blocks_card, 1, 0)
+        stats_grid.addWidget(self.allocs_card, 1, 1)
+        sl.addLayout(stats_grid)
         sl.addStretch()
         mid.addWidget(stats_card)
 
-        # Block list
         table_card = mk_card()
         tl = QVBoxLayout(table_card)
         tl.setContentsMargins(14, 12, 14, 12)
@@ -1499,12 +1479,9 @@ class FreeSpacePanel(QWidget):
         tl.addWidget(mk_label("Block list", 11, C["text_secondary"]))
         self.block_table = BlockTable()
         tl.addWidget(self.block_table)
-
-        # Activity log
         tl.addWidget(mk_label("Activity log", 11, C["text_secondary"]))
         self.log_view = LogView()
         tl.addWidget(self.log_view)
-
         mid.addWidget(table_card)
         root.addLayout(mid)
 
@@ -1519,189 +1496,155 @@ class FreeSpacePanel(QWidget):
         llay.addStretch()
         root.addWidget(leg)
 
-        # seed the block table with the initial single free block
-        self.block_table.reload([
-            {"id": 0, "start": 0, "size": 256, "state": "free"}
-        ])
+        self.update_ui("Simulator initialised")
 
-        # Internal memory representation
-        self.blocks = [
-            {"id": 0, "start": 0, "size": 256, "state": "free"}
-        ]
-        self.next_id = 1
+    # ---- allocation logic ----
 
-        self.btn_alloc.clicked.connect(self.allocate)
-        self.btn_free.clicked.connect(self.free_random)
-        self.btn_compact.clicked.connect(self.compact_memory)
-        self.btn_reset.clicked.connect(self.reset_memory)
-    
-    
     def allocate(self):
-        strategy = self.strat_combo.currentText()
-        size = int(self.size_input.text())
+        """FIX: guard against empty/invalid input before parsing."""
+        text = self.size_input.text().strip()
+        if not text or not text.isdigit():
+            self.update_ui("Invalid size — please enter a positive integer.", error=True)
+            return
 
+        size     = int(text)
+        strategy = self.strat_combo.currentText()
         candidate_index = -1
 
-        # -------------------------------
-        # FIRST FIT
-        # -------------------------------
         if strategy == "First Fit":
-            for i, block in enumerate(self.blocks):
-                if block["state"] == "free" and block["size"] >= size:
+            for i, b in enumerate(self.blocks):
+                if b["state"] == "free" and b["size"] >= size:
                     candidate_index = i
                     break
 
-        # -------------------------------
-        # BEST FIT
-        # -------------------------------
         elif strategy == "Best Fit":
-            best_size = float("inf")
-            for i, block in enumerate(self.blocks):
-                if block["state"] == "free" and block["size"] >= size:
-                    if block["size"] < best_size:
-                        best_size = block["size"]
-                        candidate_index = i
+            best = float("inf")
+            for i, b in enumerate(self.blocks):
+                if b["state"] == "free" and b["size"] >= size and b["size"] < best:
+                    best = b["size"]
+                    candidate_index = i
 
-        # -------------------------------
-        # WORST FIT
-        # -------------------------------
         elif strategy == "Worst Fit":
-            worst_size = -1
-            for i, block in enumerate(self.blocks):
-                if block["state"] == "free" and block["size"] >= size:
-                    if block["size"] > worst_size:
-                        worst_size = block["size"]
-                        candidate_index = i
+            worst = -1
+            for i, b in enumerate(self.blocks):
+                if b["state"] == "free" and b["size"] >= size and b["size"] > worst:
+                    worst = b["size"]
+                    candidate_index = i
 
-        # -------------------------------
-        # QUICK FIT (simplified)
-        # -------------------------------
         elif strategy == "Quick Fit":
-            # Try exact match first
-            for i, block in enumerate(self.blocks):
-                if block["state"] == "free" and block["size"] == size:
+            # Prefer exact-size match; fall back to first fit
+            for i, b in enumerate(self.blocks):
+                if b["state"] == "free" and b["size"] == size:
                     candidate_index = i
                     break
-
-            # fallback → first fit
             if candidate_index == -1:
-                for i, block in enumerate(self.blocks):
-                    if block["state"] == "free" and block["size"] >= size:
+                for i, b in enumerate(self.blocks):
+                    if b["state"] == "free" and b["size"] >= size:
                         candidate_index = i
                         break
 
-        # -------------------------------
-        # NO BLOCK FOUND
-        # -------------------------------
         if candidate_index == -1:
-            self.update_ui("Allocation failed ❌", error=True)
+            self.update_ui(f"Allocation failed — no free block >= {size} KB", error=True)
             return
 
-        # -------------------------------
-        # SPLIT BLOCK
-        # -------------------------------
         block = self.blocks[candidate_index]
-
         new_block = {
-            "id": self.next_id,
+            "id":    self.next_id,
             "start": block["start"],
-            "size": size,
-            "state": "used"
+            "size":  size,
+            "state": "used",
         }
         self.next_id += 1
-
         remaining = block["size"] - size
-
         self.blocks[candidate_index] = new_block
 
         if remaining > 0:
             self.blocks.insert(candidate_index + 1, {
-                "id": self.next_id,
+                "id":    self.next_id,
                 "start": block["start"] + size,
-                "size": remaining,
-                "state": "free"
+                "size":  remaining,
+                "state": "free",
             })
             self.next_id += 1
 
-        self.update_ui(f"{strategy}: Allocated {size} KB")
-    
+        self.update_ui(f"{strategy}: allocated {size} KB at {block['start']} KB (block #{new_block['id']})")
+
     def free_random(self):
-        used_blocks = [b for b in self.blocks if b["state"] == "used"]
-
-        if not used_blocks:
-            self.update_ui("No blocks to free")
+        used = [b for b in self.blocks if b["state"] == "used"]
+        if not used:
+            self.update_ui("No allocated blocks to free.", error=True)
             return
-
-        block = random.choice(used_blocks)
+        block = random.choice(used)
         block["state"] = "free"
+        self._merge_free_blocks()
+        self.update_ui(f"Freed block #{block['id']} ({block['size']} KB) — adjacent blocks merged")
 
-        self.merge_free_blocks()
-        self.update_ui(f"Freed block #{block['id']}")
-
-    def merge_free_blocks(self):
+    def _merge_free_blocks(self):
         i = 0
         while i < len(self.blocks) - 1:
-            if self.blocks[i]["state"] == "free" and self.blocks[i+1]["state"] == "free":
-                self.blocks[i]["size"] += self.blocks[i+1]["size"]
-                del self.blocks[i+1]
+            if self.blocks[i]["state"] == "free" and self.blocks[i + 1]["state"] == "free":
+                self.blocks[i]["size"] += self.blocks[i + 1]["size"]
+                del self.blocks[i + 1]
             else:
                 i += 1
 
     def compact_memory(self):
         new_blocks = []
-        current_start = 0
-
-        # Move used blocks
-        for block in self.blocks:
-            if block["state"] == "used":
-                new_blocks.append({
-                    "id": block["id"],
-                    "start": current_start,
-                    "size": block["size"],
-                    "state": "used"
-                })
-                current_start += block["size"]
-
-        # Add one big free block
-        free_size = 256 - current_start
+        cursor = 0
+        for b in self.blocks:
+            if b["state"] == "used":
+                new_blocks.append({"id": b["id"], "start": cursor, "size": b["size"], "state": "used"})
+                cursor += b["size"]
+        free_size = 256 - cursor
         if free_size > 0:
-            new_blocks.append({
-                "id": self.next_id,
-                "start": current_start,
-                "size": free_size,
-                "state": "free"
-            })
+            new_blocks.append({"id": self.next_id, "start": cursor, "size": free_size, "state": "free"})
             self.next_id += 1
-
         self.blocks = new_blocks
-        self.update_ui("Memory compacted")
+        self.update_ui("Memory compacted — all free space coalesced at top")
 
     def reset_memory(self):
-        self.blocks = [
-            {"id": 0, "start": 0, "size": 256, "state": "free"}
-        ]
+        self.blocks  = [{"id": 0, "start": 0, "size": 256, "state": "free"}]
         self.next_id = 1
-        self.update_ui("Reset memory")
+        self.log_view.clear()
+        self.update_ui("Memory reset to initial state")
 
-    def update_ui(self, message, error=False):
+    def update_ui(self, message: str, error: bool = False):
+        """Refresh all visual components and log the action."""
         self.mem_bar.reload(self.blocks)
         self.block_table.reload(self.blocks)
 
-        used = sum(b["size"] for b in self.blocks if b["state"] == "used")
-        free = sum(b["size"] for b in self.blocks if b["state"] == "free")
+        used        = sum(b["size"] for b in self.blocks if b["state"] == "used")
+        free        = sum(b["size"] for b in self.blocks if b["state"] == "free")
         free_blocks = sum(1 for b in self.blocks if b["state"] == "free")
+        allocs      = sum(1 for b in self.blocks if b["state"] == "used")
 
         self.used_lbl.setText(f"{used} KB")
         self.free_lbl.setText(f"{free} KB")
         self.blocks_lbl.setText(str(free_blocks))
+        self.allocs_lbl.setText(str(allocs))
 
-        allocations = sum(1 for b in self.blocks if b["state"] == "used")
-        self.allocs_lbl.setText(str(allocations))
-
-        if error:
-            self.log_view.append(message, C["evict_fg"])
+        # FIX: frag_badge now updates on every state change
+        if free_blocks > 1:
+            self.frag_badge.setText("Fragmentation present")
+            self.frag_badge.setStyleSheet(f"""
+                background: {C['warning_bg']};
+                border: 1px solid {C['warning_border']};
+                border-radius: 5px;
+                color: {C['warning_fg']};
+                padding: 2px 8px;
+            """)
         else:
-            self.log_view.append(message, C["text_secondary"])
+            self.frag_badge.setText("No fragmentation")
+            self.frag_badge.setStyleSheet(f"""
+                background: {C['valid_bg']};
+                border: 1px solid {C['valid_border']};
+                border-radius: 5px;
+                color: {C['valid_fg']};
+                padding: 2px 8px;
+            """)
+
+        color = C["evict_fg"] if error else C["text_secondary"]
+        self.log_view.append(message, color)
 
 
 # ============================================================================
@@ -1726,7 +1669,6 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(24, 20, 24, 20)
         root.setSpacing(14)
 
-        # ── App title ──────────────────────────────────────────────────────
         title_row = QHBoxLayout()
         title_row.addWidget(
             mk_label("Memory Management Simulator", 18, weight=QFont.Weight.Medium)
@@ -1734,16 +1676,13 @@ class MainWindow(QMainWindow):
         title_row.addStretch()
         root.addLayout(title_row)
 
-        # ── Tab bar ────────────────────────────────────────────────────────
         self._stack = QStackedWidget()
         self._stack.setStyleSheet("background: transparent;")
 
         self._tab_bar = TabBar(self._stack.setCurrentIndex)
         root.addWidget(self._tab_bar)
-
         root.addWidget(mk_divider())
 
-        # ── Panels ────────────────────────────────────────────────────────
         self._mmu_panel  = MMUPanel()
         self._rep_panel  = PageReplacementPanel()
         self._free_panel = FreeSpacePanel()
