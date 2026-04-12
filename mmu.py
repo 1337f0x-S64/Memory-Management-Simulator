@@ -1247,7 +1247,7 @@ class MemoryBar(QWidget):
             seg.deleteLater()
         self._segments.clear()
         for b in blocks:
-            label = f"{b['size']}K" if b["size"] >= 16 else ""
+            label = f"{b['size']}K"
             seg = MemorySegment(b["size"] / self.total_kb, label, b["state"])
             seg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self._lay.addWidget(seg, stretch=b["size"])
